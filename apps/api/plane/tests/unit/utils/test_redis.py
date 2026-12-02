@@ -8,7 +8,6 @@ import ssl
 import pytest
 from redis import Connection, SSLConnection
 
-from plane.settings.common import _redis_ssl_kwargs
 from plane.settings.redis import redis_instance
 
 CA_BUNDLE = "/etc/plane/redis-ca.pem"
@@ -24,27 +23,6 @@ def redis_tls_env(monkeypatch):
 
 @pytest.mark.unit
 class TestRedisSslKwargs:
-    @pytest.mark.parametrize(
-        ("env", "expected"),
-        [
-            ({}, {"ssl_cert_reqs": "required", "ssl_check_hostname": True}),
-            ({"REDIS_SSL_CERT_REQS": ""}, {"ssl_cert_reqs": "required", "ssl_check_hostname": True}),
-            ({"REDIS_SSL_CERT_REQS": " Required "}, {"ssl_cert_reqs": "required", "ssl_check_hostname": True}),
-            ({"REDIS_SSL_CERT_REQS": "optional"}, {"ssl_cert_reqs": "optional", "ssl_check_hostname": True}),
-            ({"REDIS_SSL_CERT_REQS": "none"}, {"ssl_cert_reqs": "none", "ssl_check_hostname": False}),
-            (
-                {"REDIS_SSL_CA_CERTS": CA_BUNDLE},
-                {"ssl_cert_reqs": "required", "ssl_check_hostname": True, "ssl_ca_certs": CA_BUNDLE},
-            ),
-            ({"REDIS_SSL_CA_CERTS": ""}, {"ssl_cert_reqs": "required", "ssl_check_hostname": True}),
-        ],
-    )
-    def test_maps_env_to_ssl_kwargs(self, redis_tls_env, env, expected):
-        for name, value in env.items():
-            redis_tls_env.setenv(name, value)
-
-        assert _redis_ssl_kwargs() == expected
-
     # Re-executes the settings module with a rediss:// REDIS_URL; it is already imported, which runpy warns about.
     @pytest.mark.filterwarnings("ignore::RuntimeWarning")
     def test_cache_connection_pool_verifies_tls_for_rediss_urls(self, redis_tls_env):
@@ -54,7 +32,7 @@ class TestRedisSslKwargs:
         options = runpy.run_module("plane.settings.common")["CACHES"]["default"]["OPTIONS"]
 
         assert options["CONNECTION_POOL_KWARGS"] == {
-            "ssl_cert_reqs": "required",
+            "ssl_cert_reqs": ssl.CERT_REQUIRED,
             "ssl_check_hostname": True,
             "ssl_ca_certs": CA_BUNDLE,
         }
@@ -119,7 +97,6 @@ class TestRedisInstance:
     def test_tls_verifies_certificate_and_hostname_by_default(self, settings, redis_tls_env):
         settings.REDIS_SSL = True
         settings.REDIS_URL = "rediss://cache.example:6380/0"
-        settings.REDIS_SSL_KWARGS = _redis_ssl_kwargs()
 
         with redis_instance() as client:
             connection = client.connection_pool.make_connection()
@@ -129,55 +106,38 @@ class TestRedisInstance:
             assert connection.ca_certs is None
 
     def test_tls_uses_configured_ca_bundle(self, settings, redis_tls_env):
-        redis_tls_env.setenv("REDIS_SSL_CA_CERTS", CA_BUNDLE)
+        settings.REDIS_SSL_CA_CERTS = CA_BUNDLE
         settings.REDIS_SSL = True
         settings.REDIS_URL = "rediss://cache.example:6380/0"
-        settings.REDIS_SSL_KWARGS = _redis_ssl_kwargs()
 
         with redis_instance() as client:
             connection = client.connection_pool.make_connection()
             assert connection.cert_reqs == ssl.CERT_REQUIRED
             assert connection.ca_certs == CA_BUNDLE
 
-    def test_tls_optional_still_checks_hostname(self, settings, redis_tls_env):
-        redis_tls_env.setenv("REDIS_SSL_CERT_REQS", "optional")
-        settings.REDIS_SSL = True
+    @pytest.mark.parametrize("override", ["optional", "none"])
+    def test_env_cannot_disable_tls_verification(self, settings, redis_tls_env, override):
+        redis_tls_env.setenv("REDIS_SSL_CERT_REQS", override)
         settings.REDIS_URL = "rediss://cache.example:6380/0"
-        settings.REDIS_SSL_KWARGS = _redis_ssl_kwargs()
 
         with redis_instance() as client:
             connection = client.connection_pool.make_connection()
-            assert connection.cert_reqs == ssl.CERT_OPTIONAL
+            assert connection.cert_reqs == ssl.CERT_REQUIRED
             assert connection.check_hostname is True
 
-    def test_tls_verification_can_be_turned_off_explicitly(self, settings, redis_tls_env):
-        redis_tls_env.setenv("REDIS_SSL_CERT_REQS", "none")
-        settings.REDIS_SSL = True
-        settings.REDIS_URL = "rediss://cache.example:6380/0"
-        settings.REDIS_SSL_KWARGS = _redis_ssl_kwargs()
-
-        with redis_instance() as client:
-            connection = client.connection_pool.make_connection()
-            assert connection.cert_reqs == ssl.CERT_NONE
-            assert connection.check_hostname is False
-
-    @pytest.mark.parametrize(
-        ("query", "cert_reqs"),
-        [("ssl_cert_reqs=none", ssl.CERT_NONE), ("ssl_check_hostname=false", ssl.CERT_REQUIRED)],
-    )
-    # Re-executes the settings module so REDIS_SSL_KWARGS is derived from REDIS_URL.
+    @pytest.mark.parametrize("query", ["ssl_cert_reqs=none", "ssl_check_hostname=false"])
+    # Re-executes the settings module so the cache pool is configured from REDIS_URL.
     @pytest.mark.filterwarnings("ignore::RuntimeWarning")
-    def test_tls_url_options_control_verification(self, settings, redis_tls_env, query, cert_reqs):
+    def test_tls_url_options_cannot_disable_verification(self, settings, redis_tls_env, query):
         redis_tls_env.setenv("REDIS_URL", f"rediss://host:6380/0?{query}")
         common = runpy.run_module("plane.settings.common")
         settings.REDIS_SSL = common["REDIS_SSL"]
         settings.REDIS_URL = common["REDIS_URL"]
-        settings.REDIS_SSL_KWARGS = common["REDIS_SSL_KWARGS"]
 
         with redis_instance() as client:
             connection = client.connection_pool.make_connection()
-            assert connection.cert_reqs == cert_reqs
-            assert connection.check_hostname is False
+            assert connection.cert_reqs == ssl.CERT_REQUIRED
+            assert connection.check_hostname is True
 
         # Same context setup as SSLConnection._connect; raises ValueError for CERT_NONE with check_hostname on
         context = ssl.create_default_context()
@@ -192,6 +152,6 @@ class TestRedisInstance:
 
         with redis_instance() as client:
             connection = client.connection_pool.connection_kwargs
-            assert connection["ssl_cert_reqs"] == "required"
+            assert connection["ssl_cert_reqs"] == ssl.CERT_REQUIRED
             assert connection["socket_connect_timeout"] == 1.5
             assert connection["socket_timeout"] == 2

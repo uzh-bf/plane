@@ -1,0 +1,549 @@
+--- a/apps/api/plane/bgtasks/email_notification_task.py
++++ b/apps/api/plane/bgtasks/email_notification_task.py
+@@ -4,7 +4,9 @@
+
+ import logging
+ import re
+-from datetime import datetime
++from datetime import datetime, timedelta
++from smtplib import SMTPDataError, SMTPRecipientsRefused
++from urllib.parse import urlsplit
+
+ from bs4 import BeautifulSoup
+
+@@ -14,6 +16,7 @@ from django.core.mail import EmailMultiAlternatives, get_connection
+ from django.template.loader import render_to_string
+
+ # Django imports
++from django.conf import settings
+ from django.utils import timezone
+
+ # Module imports
+@@ -45,16 +48,23 @@ def release_lock(lock_id):
+
+ @shared_task
+ def stack_email_notification():
++    # Reclaim unsent work after a lost task or worker crash. The lease exceeds
++    # the five-minute send lock and is renewed before each publication attempt.
++    EmailNotificationLog.objects.filter(
++        sent_at__isnull=True, processed_at__lte=timezone.now() - timedelta(minutes=10)
++    ).update(processed_at=None)
+     # get all email notifications
+-    email_notifications = EmailNotificationLog.objects.filter(processed_at__isnull=True).order_by("receiver").values()
++    email_notifications = (
++        EmailNotificationLog.objects.filter(processed_at__isnull=True, sent_at__isnull=True)
++        .order_by("receiver")
++        .values()
++    )
+
+     # Create the below format for each of the issues
+     # {"issue_id" : { "actor_id1": [ { data }, { data } ], "actor_id2": [ { data }, { data } ] }}
+
+     # Convert to unique receivers list
+     receivers = list(set([str(notification.get("receiver_id")) for notification in email_notifications]))
+-    processed_notifications = []
+-    emails_to_send = []
+     # Loop through all the issues to create the emails
+     for receiver_id in receivers:
+         # Notification triggered for the receiver
+@@ -70,25 +80,23 @@ def stack_email_notification():
+             payload.setdefault(issue_id, {}).setdefault(str(receiver_notification.get("triggered_by_id")), []).append(
+                 receiver_notification.get("data")
+             )
+-            # append processed notifications
+-            processed_notifications.append(receiver_notification.get("id"))
+             email_notification_ids.setdefault(issue_id, []).append(receiver_notification.get("id"))
+
+         for issue_id, notification_data in payload.items():
+-            emails_to_send.append((issue_id, notification_data, receiver_id, email_notification_ids[issue_id]))
+-
+-    # Mark the logs processed before dispatching, so this update never races the
+-    # send tasks' `sent_at` updates on the same rows
+-    EmailNotificationLog.objects.filter(pk__in=processed_notifications).update(processed_at=timezone.now())
+-
+-    # Create emails for all the issues
+-    for issue_id, notification_data, receiver_id, ids in emails_to_send:
+-        send_email_notification.delay(
+-            issue_id=issue_id,
+-            notification_data=notification_data,
+-            receiver_id=receiver_id,
+-            email_notification_ids=ids,
+-        )
++            ids = email_notification_ids[issue_id]
++            # Mark before publishing so a fast failing sender can restore eligibility.
++            pending = EmailNotificationLog.objects.filter(pk__in=ids, sent_at__isnull=True)
++            pending.update(processed_at=timezone.now())
++            try:
++                send_email_notification.delay(
++                    issue_id=issue_id,
++                    notification_data=notification_data,
++                    receiver_id=receiver_id,
++                    email_notification_ids=ids,
++                )
++            except Exception:
++                pending.update(processed_at=None)
++                raise
+
+
+ def create_payload(notification_data):
+@@ -156,6 +164,35 @@ def process_html_content(content):
+     return processed_content_list
+
+
++def notification_origin(cached_origin):
++    for candidate in (cached_origin, settings.WEB_URL):
++        if isinstance(candidate, bytes):
++            try:
++                candidate = candidate.decode("utf-8")
++            except UnicodeDecodeError:
++                continue
++        if not isinstance(candidate, str) or any(
++            char.isspace() or ord(char) < 32 or ord(char) == 127 for char in candidate
++        ):
++            continue
++        try:
++            parsed = urlsplit(candidate)
++            if (
++                parsed.scheme in ("http", "https")
++                and parsed.hostname
++                and parsed.port != 0
++                and parsed.username is None
++                and parsed.password is None
++                and not parsed.query
++                and not parsed.fragment
++                and "\\" not in candidate
++            ):
++                return candidate.rstrip("/")
++        except ValueError:
++            continue
++    raise ValueError("A valid HTTP(S) WEB_URL is required for notification links")
++
++
+ @shared_task
+ def send_email_notification(issue_id, notification_data, receiver_id, email_notification_ids):
+     # Convert UUIDs to a sorted, concatenated string
+@@ -164,15 +201,15 @@ def send_email_notification(issue_id, notification_data, receiver_id, email_noti
+     lock_id = f"send_email_notif_{issue_id}_{receiver_id}_{ids_str}"
+
+     # acquire the lock for sending emails
++    locked = False
+     try:
+         if acquire_lock(lock_id=lock_id):
++            locked = True
++            if not EmailNotificationLog.objects.filter(pk__in=email_notification_ids, sent_at__isnull=True).exists():
++                return
+             # get the redis instance
+             ri = redis_instance()
+-            base_api = ri.get(str(issue_id)).decode() if ri.get(str(issue_id)) else None
+-
+-            # Skip if base api is not present
+-            if not base_api:
+-                return
++            base_api = notification_origin(ri.get(str(issue_id)))
+
+             data = create_payload(notification_data=notification_data)
+
+@@ -269,45 +306,57 @@ def send_email_notification(issue_id, notification_data, receiver_id, email_noti
+             html_content = render_to_string("emails/notifications/issue-updates.html", context)
+             text_content = generate_plain_text_from_html(html_content)
+
+-            try:
+-                connection = get_connection(
+-                    host=EMAIL_HOST,
+-                    port=int(EMAIL_PORT),
+-                    username=EMAIL_HOST_USER,
+-                    password=EMAIL_HOST_PASSWORD,
+-                    use_tls=EMAIL_USE_TLS == "1",
+-                    use_ssl=EMAIL_USE_SSL == "1",
+-                )
+-
+-                msg = EmailMultiAlternatives(
+-                    subject=subject,
+-                    body=text_content,
+-                    from_email=EMAIL_FROM,
+-                    to=[receiver.email],
+-                    connection=connection,
+-                )
+-                msg.attach_alternative(html_content, "text/html")
+-                msg.send()
+-                logging.getLogger("plane.worker").info("Email Sent Successfully")
++            connection = get_connection(
++                host=EMAIL_HOST,
++                port=int(EMAIL_PORT),
++                username=EMAIL_HOST_USER,
++                password=EMAIL_HOST_PASSWORD,
++                use_tls=EMAIL_USE_TLS == "1",
++                use_ssl=EMAIL_USE_SSL == "1",
++            )
+
+-                # Update the logs
+-                EmailNotificationLog.objects.filter(pk__in=email_notification_ids).update(sent_at=timezone.now())
++            msg = EmailMultiAlternatives(
++                subject=subject,
++                body=text_content,
++                from_email=EMAIL_FROM,
++                to=[receiver.email],
++                connection=connection,
++            )
++            msg.attach_alternative(html_content, "text/html")
++            if msg.send() != 1:
++                raise RuntimeError("Notification email was not sent")
++            logging.getLogger("plane.worker").info("Email Sent Successfully")
+
+-                # release the lock
+-                release_lock(lock_id=lock_id)
+-                return
+-            except Exception as e:
+-                log_exception(e)
+-                # release the lock
+-                release_lock(lock_id=lock_id)
+-                return
++            # Update the logs
++            EmailNotificationLog.objects.filter(pk__in=email_notification_ids).update(sent_at=timezone.now())
++            return
+         else:
+             logging.getLogger("plane.worker").info("Duplicate email received skipping")
+             return
+     except (Issue.DoesNotExist, User.DoesNotExist):
+-        release_lock(lock_id=lock_id)
++        EmailNotificationLog.objects.filter(pk__in=email_notification_ids, sent_at__isnull=True).update(
++            deleted_at=timezone.now()
++        )
+         return
++    except (SMTPRecipientsRefused, SMTPDataError) as e:
++        codes = [code for code, _ in e.recipients.values()] if isinstance(e, SMTPRecipientsRefused) else [e.smtp_code]
++        if codes and all(500 <= int(code) < 600 for code in codes):
++            EmailNotificationLog.objects.filter(pk__in=email_notification_ids, sent_at__isnull=True).update(
++                deleted_at=timezone.now()
++            )
++            log_exception(e)
++            return
++        EmailNotificationLog.objects.filter(pk__in=email_notification_ids, sent_at__isnull=True).update(
++            processed_at=None
++        )
++        log_exception(e)
++        raise
+     except Exception as e:
++        EmailNotificationLog.objects.filter(pk__in=email_notification_ids, sent_at__isnull=True).update(
++            processed_at=None
++        )
+         log_exception(e)
+-        release_lock(lock_id=lock_id)
+-        return
++        raise
++    finally:
++        if locked:
++            release_lock(lock_id=lock_id)
+--- a/apps/api/plane/bgtasks/issue_activities_task.py
++++ b/apps/api/plane/bgtasks/issue_activities_task.py
+@@ -1572,9 +1572,12 @@ def issue_activity(
+
+         if issue_id is not None:
+             if origin:
+-                ri = redis_instance()
+                 # set the request origin in redis
+-                ri.set(str(issue_id), origin, ex=600)
++                try:
++                    ri = redis_instance()
++                    ri.set(str(issue_id), origin, ex=600)
++                except Exception as e:
++                    log_exception(e)
+             issue = Issue.objects.filter(pk=issue_id, project_id=project_id).first()
+             if issue:
+                 try:
+--- a/apps/api/plane/db/management/commands/clear_cache.py
++++ b/apps/api/plane/db/management/commands/clear_cache.py
+@@ -8,7 +8,7 @@ from django.core.management import BaseCommand
+
+
+ class Command(BaseCommand):
+-    help = "Clear Cache before starting the server to remove stale values"
++    help = "Clear an explicitly named cache key while preserving shared Redis state"
+
+     def add_arguments(self, parser):
+         # Positional argument
+@@ -21,8 +21,7 @@ class Command(BaseCommand):
+                 self.stdout.write(self.style.SUCCESS(f"Cache Cleared for key: {options['key']}"))
+                 return
+
+-            cache.clear()
+-            self.stdout.write(self.style.SUCCESS("Cache Cleared"))
++            self.stdout.write(self.style.WARNING("No cache key specified; shared Redis state preserved"))
+             return
+         except Exception:
+             # Another ClientError occurred
+--- a/apps/api/plane/settings/common.py
++++ b/apps/api/plane/settings/common.py
+@@ -8,7 +8,6 @@
+ import ipaddress
+ import logging
+ import os
+-from urllib.parse import parse_qs
+ from urllib.parse import urlparse
+ from urllib.parse import urljoin
+
+@@ -21,6 +20,7 @@ from corsheaders.defaults import default_headers
+
+
+ # Module imports
++from plane.settings.redis import redis_tls_kwargs, redis_url_for_client, redis_url_is_tls
+ from plane.utils.url import is_valid_url
+
+
+@@ -268,37 +268,19 @@ if os.environ.get("ENABLE_READ_REPLICA", "0") == "1":
+
+ # Redis Config
+ REDIS_URL = os.environ.get("REDIS_URL")
+-REDIS_SSL = REDIS_URL and "rediss" in REDIS_URL
+-
+-
+-def _redis_ssl_kwargs(url=None):
+-    """
+-    TLS options for rediss:// connections. The server certificate and hostname are
+-    verified against the system CA bundle, or REDIS_SSL_CA_CERTS when set.
+-    REDIS_SSL_CERT_REQS=none turns verification off.
+-
+-    Query options in the URL override these kwargs in redis-py, so an ssl_cert_reqs
+-    there takes precedence over REDIS_SSL_CERT_REQS. The hostname is checked unless
+-    verification is off (none); an explicit ssl_check_hostname in the URL still wins.
+-    """
+-    url_cert_reqs = parse_qs(urlparse(url or "").query).get("ssl_cert_reqs", [""])[0]
+-    cert_reqs = (url_cert_reqs or os.environ.get("REDIS_SSL_CERT_REQS", "")).strip().lower() or "required"
+-    kwargs = {"ssl_cert_reqs": cert_reqs, "ssl_check_hostname": cert_reqs != "none"}
+-    if os.environ.get("REDIS_SSL_CA_CERTS"):
+-        kwargs["ssl_ca_certs"] = os.environ["REDIS_SSL_CA_CERTS"]
+-    return kwargs
+-
+-
+-REDIS_SSL_KWARGS = _redis_ssl_kwargs(REDIS_URL)
++# Optional CA bundle for a private Redis CA (mounted into the API and worker
++# images); the system trust store applies when this is unset.
++REDIS_SSL_CA_CERTS = os.environ.get("REDIS_SSL_CA_CERTS") or None
++REDIS_SSL = redis_url_is_tls(REDIS_URL)
+
+ if REDIS_SSL:
+     CACHES = {
+         "default": {
+             "BACKEND": "django_redis.cache.RedisCache",
+-            "LOCATION": REDIS_URL,
++            "LOCATION": redis_url_for_client(REDIS_URL),
+             "OPTIONS": {
+                 "CLIENT_CLASS": "django_redis.client.DefaultClient",
+-                "CONNECTION_POOL_KWARGS": REDIS_SSL_KWARGS,
++                "CONNECTION_POOL_KWARGS": redis_tls_kwargs(REDIS_SSL_CA_CERTS),
+             },
+         }
+     }
+--- a/apps/api/plane/settings/redis.py
++++ b/apps/api/plane/settings/redis.py
+@@ -2,16 +2,75 @@
+ # SPDX-License-Identifier: AGPL-3.0-only
+ # See the LICENSE file for details.
+
++import logging
++import ssl
++from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
++
+ import redis
+ from django.conf import settings
+
++_logger = logging.getLogger("plane")
++
++TLS_SCHEME = "rediss"
++TLS_QUERY_PREFIX = "ssl_"
++
++
++def redis_url_is_tls(url):
++    """Return True only for an explicit rediss:// URL.
++
++    Substring matching would also treat a query value that happens to contain
++    "rediss" as TLS and change which validation rules apply to the client.
++    """
++    return bool(url) and urlsplit(url).scheme == TLS_SCHEME
++
++
++def redis_url_for_client(url):
++    """Strip ssl_* query parameters before a URL reaches redis-py.
++
++    redis-py lets URL query parameters override keyword arguments, so
++    ``?ssl_cert_reqs=none`` would disable certificate verification even when
++    the caller asks for it. TLS behaviour is set by the settings below and by
++    ``redis_tls_kwargs`` only; values carried in the URL are ignored.
++    """
++    parsed = urlsplit(url)
++    if not parsed.query:
++        return url
++
++    pairs = parse_qsl(parsed.query, keep_blank_values=True)
++    kept = [(key, value) for key, value in pairs if not key.lower().startswith(TLS_QUERY_PREFIX)]
++    if len(kept) == len(pairs):
++        return url
++
++    ignored = sorted({key for key, _ in pairs if key.lower().startswith(TLS_QUERY_PREFIX)})
++    _logger.warning(
++        "Ignoring TLS query parameters %s in REDIS_URL; rediss:// connections always verify the certificate chain and hostname.",
++        ", ".join(ignored),
++    )
++    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(kept), parsed.fragment))
++
++
++def redis_tls_kwargs(ca_certs=None):
++    """Return the TLS validation kwargs required for every rediss:// client.
++
++    redis-py defaults ``ssl_check_hostname`` to False, so hostname
++    verification has to be requested explicitly. A CA file is used only when
++    one is configured; otherwise the system trust store applies.
++    """
++    kwargs = {
++        "ssl_cert_reqs": ssl.CERT_REQUIRED,
++        "ssl_check_hostname": True,
++    }
++    if ca_certs:
++        kwargs["ssl_ca_certs"] = ca_certs
++    return kwargs
++
+
+ def redis_instance():
+     # connect to redis
+-    if settings.REDIS_SSL and settings.REDIS_URL and settings.REDIS_URL.startswith("rediss://"):
+-        # Use the same URL parsing for TLS credentials, database and query options.
+-        ri = redis.Redis.from_url(settings.REDIS_URL, db=0, **settings.REDIS_SSL_KWARGS)
++    url = settings.REDIS_URL
++    if redis_url_is_tls(url):
++        kwargs = redis_tls_kwargs(getattr(settings, "REDIS_SSL_CA_CERTS", None))
+     else:
+-        ri = redis.Redis.from_url(settings.REDIS_URL, db=0)
+-
+-    return ri
++        kwargs = {}
++    # Let redis-py decode credentials and select the URL database for both schemes.
++    return redis.Redis.from_url(redis_url_for_client(url), db=0, **kwargs)
+--- a/apps/api/plane/tests/unit/utils/test_redis.py
++++ b/apps/api/plane/tests/unit/utils/test_redis.py
+@@ -8,7 +8,6 @@ import ssl
+ import pytest
+ from redis import Connection, SSLConnection
+
+-from plane.settings.common import _redis_ssl_kwargs
+ from plane.settings.redis import redis_instance
+
+ CA_BUNDLE = "/etc/plane/redis-ca.pem"
+@@ -24,27 +23,6 @@ def redis_tls_env(monkeypatch):
+
+ @pytest.mark.unit
+ class TestRedisSslKwargs:
+-    @pytest.mark.parametrize(
+-        ("env", "expected"),
+-        [
+-            ({}, {"ssl_cert_reqs": "required", "ssl_check_hostname": True}),
+-            ({"REDIS_SSL_CERT_REQS": ""}, {"ssl_cert_reqs": "required", "ssl_check_hostname": True}),
+-            ({"REDIS_SSL_CERT_REQS": " Required "}, {"ssl_cert_reqs": "required", "ssl_check_hostname": True}),
+-            ({"REDIS_SSL_CERT_REQS": "optional"}, {"ssl_cert_reqs": "optional", "ssl_check_hostname": True}),
+-            ({"REDIS_SSL_CERT_REQS": "none"}, {"ssl_cert_reqs": "none", "ssl_check_hostname": False}),
+-            (
+-                {"REDIS_SSL_CA_CERTS": CA_BUNDLE},
+-                {"ssl_cert_reqs": "required", "ssl_check_hostname": True, "ssl_ca_certs": CA_BUNDLE},
+-            ),
+-            ({"REDIS_SSL_CA_CERTS": ""}, {"ssl_cert_reqs": "required", "ssl_check_hostname": True}),
+-        ],
+-    )
+-    def test_maps_env_to_ssl_kwargs(self, redis_tls_env, env, expected):
+-        for name, value in env.items():
+-            redis_tls_env.setenv(name, value)
+-
+-        assert _redis_ssl_kwargs() == expected
+-
+     # Re-executes the settings module with a rediss:// REDIS_URL; it is already imported, which runpy warns about.
+     @pytest.mark.filterwarnings("ignore::RuntimeWarning")
+     def test_cache_connection_pool_verifies_tls_for_rediss_urls(self, redis_tls_env):
+@@ -54,7 +32,7 @@ class TestRedisSslKwargs:
+         options = runpy.run_module("plane.settings.common")["CACHES"]["default"]["OPTIONS"]
+
+         assert options["CONNECTION_POOL_KWARGS"] == {
+-            "ssl_cert_reqs": "required",
++            "ssl_cert_reqs": ssl.CERT_REQUIRED,
+             "ssl_check_hostname": True,
+             "ssl_ca_certs": CA_BUNDLE,
+         }
+@@ -119,7 +97,6 @@ class TestRedisInstance:
+     def test_tls_verifies_certificate_and_hostname_by_default(self, settings, redis_tls_env):
+         settings.REDIS_SSL = True
+         settings.REDIS_URL = "rediss://cache.example:6380/0"
+-        settings.REDIS_SSL_KWARGS = _redis_ssl_kwargs()
+
+         with redis_instance() as client:
+             connection = client.connection_pool.make_connection()
+@@ -129,55 +106,38 @@ class TestRedisInstance:
+             assert connection.ca_certs is None
+
+     def test_tls_uses_configured_ca_bundle(self, settings, redis_tls_env):
+-        redis_tls_env.setenv("REDIS_SSL_CA_CERTS", CA_BUNDLE)
++        settings.REDIS_SSL_CA_CERTS = CA_BUNDLE
+         settings.REDIS_SSL = True
+         settings.REDIS_URL = "rediss://cache.example:6380/0"
+-        settings.REDIS_SSL_KWARGS = _redis_ssl_kwargs()
+
+         with redis_instance() as client:
+             connection = client.connection_pool.make_connection()
+             assert connection.cert_reqs == ssl.CERT_REQUIRED
+             assert connection.ca_certs == CA_BUNDLE
+
+-    def test_tls_optional_still_checks_hostname(self, settings, redis_tls_env):
+-        redis_tls_env.setenv("REDIS_SSL_CERT_REQS", "optional")
+-        settings.REDIS_SSL = True
++    @pytest.mark.parametrize("override", ["optional", "none"])
++    def test_env_cannot_disable_tls_verification(self, settings, redis_tls_env, override):
++        redis_tls_env.setenv("REDIS_SSL_CERT_REQS", override)
+         settings.REDIS_URL = "rediss://cache.example:6380/0"
+-        settings.REDIS_SSL_KWARGS = _redis_ssl_kwargs()
+
+         with redis_instance() as client:
+             connection = client.connection_pool.make_connection()
+-            assert connection.cert_reqs == ssl.CERT_OPTIONAL
++            assert connection.cert_reqs == ssl.CERT_REQUIRED
+             assert connection.check_hostname is True
+
+-    def test_tls_verification_can_be_turned_off_explicitly(self, settings, redis_tls_env):
+-        redis_tls_env.setenv("REDIS_SSL_CERT_REQS", "none")
+-        settings.REDIS_SSL = True
+-        settings.REDIS_URL = "rediss://cache.example:6380/0"
+-        settings.REDIS_SSL_KWARGS = _redis_ssl_kwargs()
+-
+-        with redis_instance() as client:
+-            connection = client.connection_pool.make_connection()
+-            assert connection.cert_reqs == ssl.CERT_NONE
+-            assert connection.check_hostname is False
+-
+-    @pytest.mark.parametrize(
+-        ("query", "cert_reqs"),
+-        [("ssl_cert_reqs=none", ssl.CERT_NONE), ("ssl_check_hostname=false", ssl.CERT_REQUIRED)],
+-    )
+-    # Re-executes the settings module so REDIS_SSL_KWARGS is derived from REDIS_URL.
++    @pytest.mark.parametrize("query", ["ssl_cert_reqs=none", "ssl_check_hostname=false"])
++    # Re-executes the settings module so the cache pool is configured from REDIS_URL.
+     @pytest.mark.filterwarnings("ignore::RuntimeWarning")
+-    def test_tls_url_options_control_verification(self, settings, redis_tls_env, query, cert_reqs):
++    def test_tls_url_options_cannot_disable_verification(self, settings, redis_tls_env, query):
+         redis_tls_env.setenv("REDIS_URL", f"rediss://host:6380/0?{query}")
+         common = runpy.run_module("plane.settings.common")
+         settings.REDIS_SSL = common["REDIS_SSL"]
+         settings.REDIS_URL = common["REDIS_URL"]
+-        settings.REDIS_SSL_KWARGS = common["REDIS_SSL_KWARGS"]
+
+         with redis_instance() as client:
+             connection = client.connection_pool.make_connection()
+-            assert connection.cert_reqs == cert_reqs
+-            assert connection.check_hostname is False
++            assert connection.cert_reqs == ssl.CERT_REQUIRED
++            assert connection.check_hostname is True
+
+         # Same context setup as SSLConnection._connect; raises ValueError for CERT_NONE with check_hostname on
+         context = ssl.create_default_context()
+@@ -192,6 +152,6 @@ class TestRedisInstance:
+
+         with redis_instance() as client:
+             connection = client.connection_pool.connection_kwargs
+-            assert connection["ssl_cert_reqs"] == "required"
++            assert connection["ssl_cert_reqs"] == ssl.CERT_REQUIRED
+             assert connection["socket_connect_timeout"] == 1.5
+             assert connection["socket_timeout"] == 2
